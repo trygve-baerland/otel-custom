@@ -1,0 +1,2 @@
+# Local ocb build output — the image rebuilds it inside the build stage.
+_build/

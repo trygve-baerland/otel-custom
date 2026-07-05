@@ -1,0 +1,42 @@
+# OpenTelemetry Collector Builder (ocb) manifest.
+#
+# Builds a custom collector distribution bundling the stock components this
+# demo uses PLUS the local msggraph messaging-edge connector.
+#
+# Versions match the connector module's go.mod: collector release 0.155.0
+# (stable modules 1.61.0).
+#
+# Build (run from this directory so ./msggraph resolves):
+#   go install go.opentelemetry.io/collector/cmd/builder@v0.155.0
+#   builder --config=builder-config.yaml
+
+dist:
+  name: otelcol-msggraph
+  description: Custom OTel Collector with the msggraph messaging-edge connector
+  output_path: ./_build
+  otelcol_version: 0.155.0
+
+receivers:
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.155.0
+
+processors:
+  - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.155.0
+  # Partitions the trace stream so the stock servicegraph connector never sees
+  # messaging spans (keeps the "unknown"/"user" virtual nodes out of the graph).
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/filterprocessor v0.155.0
+
+exporters:
+  - gomod: go.opentelemetry.io/collector/exporter/debugexporter v0.155.0
+  - gomod: go.opentelemetry.io/collector/exporter/otlpexporter v0.155.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/prometheusremotewriteexporter v0.155.0
+
+connectors:
+  # Stock service-graph for RPC (client/server) edges.
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/connector/servicegraphconnector v0.155.0
+  # Our messaging-edge connector, built from the local module.
+  - gomod: github.com/trygve-baerland/otel-collector/msggraph v0.1.0
+    path: ./msggraph
+
+# providers: omitted on purpose — ocb includes the default set (env, file, yaml,
+# http, https). Add an explicit `providers:` block only if your ocb version
+# doesn't default them.

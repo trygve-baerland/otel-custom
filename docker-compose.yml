@@ -67,7 +67,7 @@ services:
   # --- Observability backbone ---
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.119.0
+    build: ./otel-collector
     container_name: otel-collector
     command: ["--config=/etc/otel/config.yaml"]
     volumes:

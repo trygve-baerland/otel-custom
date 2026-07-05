@@ -9,18 +9,29 @@ receivers:
 processors:
   batch: {}
 
+  # Drop messaging spans before they reach the stock servicegraph connector, so
+  # it doesn't synthesize "unknown"/"user" virtual nodes from our unpaired
+  # PRODUCER/CONSUMER spans. Everything with a messaging.system attribute is
+  # ours to handle via the msggraph connector.
+  filter/drop_messaging:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["messaging.system"] != nil'
+
 connectors:
-  # Stock service-graph connector: pairs CLIENT<->SERVER spans into request
-  # edges and emits traces_service_graph_* metrics. It does NOT pair
-  # PRODUCER<->CONSUMER (messaging) spans -- that's the gap the custom
-  # connector will fill. Kept here as the baseline to extend/replace.
+  # Stock service-graph: RPC (CLIENT<->SERVER) edges only. Messaging spans are
+  # filtered out of its input pipeline below.
   servicegraph:
-    # Look up matching spans within this window before giving up.
     store:
       ttl: 5s
       max_items: 10000
-    # Emit an explicit "expired" edge series so unpaired spans are visible.
     latency_histogram_buckets: [1ms, 10ms, 100ms, 250ms, 1s, 5s, 10s]
+
+  # Our custom connector: pairs PRODUCER<->CONSUMER via the consumer's span link
+  # and emits producer -> topic -> consumer edges. Options (if any) come from
+  # the msggraph Config struct; empty = defaults.
+  msggraph: {}
 
 exporters:
   # Traces -> Tempo (OTLP gRPC)
@@ -29,32 +40,45 @@ exporters:
     tls:
       insecure: true
 
-  # Metrics -> Mimir (Prometheus remote_write)
+  # Metrics -> Mimir (Prometheus remote_write). Mimir runs with multitenancy
+  # disabled (tenant "anonymous"); no auth header needed.
   prometheusremotewrite:
     endpoint: http://mimir:9009/api/v1/push
-    # Mimir runs with multitenancy disabled (tenant "anonymous"); no auth header needed.
     resource_to_telemetry_conversion:
       enabled: true
 
   # Handy while bringing things up; drop later if noisy.
   debug:
-    verbosity: detailed
+    verbosity: normal
 
 service:
   pipelines:
-    traces:
+    # All spans go to Tempo unchanged.
+    traces/tempo:
       receivers: [otlp]
       processors: [batch]
-      # servicegraph consumes the trace stream to build graph metrics.
-      exporters: [otlp/tempo, debug, servicegraph]
-    # Metrics that arrive over OTLP from the services.
-    metrics:
+      exporters: [otlp/tempo, debug]
+
+    # RPC service graph: stock connector, messaging spans removed.
+    traces/rpcgraph:
+      receivers: [otlp]
+      processors: [filter/drop_messaging]
+      exporters: [servicegraph]
+
+    # Messaging service graph: our connector owns the messaging spans.
+    traces/msggraph:
+      receivers: [otlp]
+      exporters: [msggraph]
+
+    # Metrics arriving over OTLP from the services (sender/receiver).
+    metrics/otlp:
       receivers: [otlp]
       processors: [batch]
       exporters: [prometheusremotewrite]
-    # Service-graph metrics produced by the connector.
-    metrics/servicegraph:
-      receivers: [servicegraph]
+
+    # Service-graph metrics from both connectors -> Mimir.
+    metrics/graph:
+      receivers: [servicegraph, msggraph]
       processors: [batch]
       exporters: [prometheusremotewrite]
   telemetry:
