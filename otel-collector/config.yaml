@@ -1,0 +1,62 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+connectors:
+  # Stock service-graph connector: pairs CLIENT<->SERVER spans into request
+  # edges and emits traces_service_graph_* metrics. It does NOT pair
+  # PRODUCER<->CONSUMER (messaging) spans -- that's the gap the custom
+  # connector will fill. Kept here as the baseline to extend/replace.
+  servicegraph:
+    # Look up matching spans within this window before giving up.
+    store:
+      ttl: 5s
+      max_items: 10000
+    # Emit an explicit "expired" edge series so unpaired spans are visible.
+    latency_histogram_buckets: [1ms, 10ms, 100ms, 250ms, 1s, 5s, 10s]
+
+exporters:
+  # Traces -> Tempo (OTLP gRPC)
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+
+  # Metrics -> Mimir (Prometheus remote_write)
+  prometheusremotewrite:
+    endpoint: http://mimir:9009/api/v1/push
+    # Mimir runs with multitenancy disabled (tenant "anonymous"); no auth header needed.
+    resource_to_telemetry_conversion:
+      enabled: true
+
+  # Handy while bringing things up; drop later if noisy.
+  debug:
+    verbosity: normal
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      # servicegraph consumes the trace stream to build graph metrics.
+      exporters: [otlp/tempo, debug, servicegraph]
+    # Metrics that arrive over OTLP from the services.
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheusremotewrite]
+    # Service-graph metrics produced by the connector.
+    metrics/servicegraph:
+      receivers: [servicegraph]
+      processors: [batch]
+      exporters: [prometheusremotewrite]
+  telemetry:
+    logs:
+      level: info
