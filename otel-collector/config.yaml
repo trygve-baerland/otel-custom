@@ -38,7 +38,7 @@ exporters:
 
   # Handy while bringing things up; drop later if noisy.
   debug:
-    verbosity: normal
+    verbosity: detailed
 
 service:
   pipelines:

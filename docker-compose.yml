@@ -38,10 +38,15 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       KAFKA_TOPIC: events
       SEND_INTERVAL_SECONDS: "2"
+      OTEL_SERVICE_NAME: sender
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_DEBUG_CONSOLE: "true"
 
   receiver:
     build: ./receiver
@@ -49,10 +54,15 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       KAFKA_TOPIC: events
       KAFKA_GROUP_ID: receiver
+      OTEL_SERVICE_NAME: receiver
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_DEBUG_CONSOLE: "true"
 
   # --- Observability backbone ---
 
