@@ -27,6 +27,12 @@ for further details.
 
 The connector is implemented in go in the otel-collector/msggraph folder.
 
+The metrics that are actually updated through this connector is:
+
+1. `traces_service_graph_request_total`
+2. `traces_service_graph_request_failed_total`
+3. `traces_service_graph_request_server_second`
+
 The rest of the owl
 -------------------
 

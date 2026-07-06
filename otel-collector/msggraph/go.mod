@@ -3,6 +3,7 @@ module github.com/trygve-baerland/otel-collector/msggraph
 go 1.26.3
 
 require (
+	github.com/open-telemetry/opentelemetry-collector-contrib/internal/pdatautil v0.155.0
 	github.com/stretchr/testify v1.11.1
 	github.com/vibeus/opentelemetry-collector/confmap/xconfmap v0.128.0
 	go.opentelemetry.io/collector/component v1.61.0
@@ -10,6 +11,7 @@ require (
 	go.opentelemetry.io/collector/consumer v1.61.0
 	go.opentelemetry.io/collector/consumer/consumertest v0.155.0
 	go.opentelemetry.io/collector/pdata v1.61.0
+	go.opentelemetry.io/otel v1.44.0
 	go.uber.org/zap v1.28.0
 )
 
@@ -23,10 +25,12 @@ require (
 	github.com/knadh/koanf/maps v0.1.2 // indirect
 	github.com/knadh/koanf/providers/confmap v1.0.0 // indirect
 	github.com/knadh/koanf/v2 v2.2.0 // indirect
+	github.com/lightstep/go-expohisto v1.0.0 // indirect
 	github.com/mitchellh/copystructure v1.2.0 // indirect
 	github.com/mitchellh/reflectwalk v1.0.2 // indirect
 	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
 	github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee // indirect
+	github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatautil v0.155.0 // indirect
 	github.com/pmezard/go-difflib v1.0.0 // indirect
 	github.com/vibeus/opentelemetry-collector/confmap v1.34.0 // indirect
 	github.com/vibeus/opentelemetry-collector/featuregate v1.34.0 // indirect
@@ -36,7 +40,6 @@ require (
 	go.opentelemetry.io/collector/internal/fanoutconsumer v0.155.0 // indirect
 	go.opentelemetry.io/collector/pdata/pprofile v0.155.0 // indirect
 	go.opentelemetry.io/collector/pipeline v1.61.0 // indirect
-	go.opentelemetry.io/otel v1.44.0 // indirect
 	go.opentelemetry.io/otel/metric v1.44.0 // indirect
 	go.opentelemetry.io/otel/trace v1.44.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
