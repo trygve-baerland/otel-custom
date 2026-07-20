@@ -3,7 +3,6 @@ package msggraph
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
@@ -12,6 +11,10 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	conventions "go.opentelemetry.io/otel/semconv/v1.40.0"
 
 	"go.uber.org/zap"
@@ -20,6 +23,16 @@ import (
 // scopeName is the instrumentation scope stamped on the metrics we emit.
 const scopeName = "otelcol/msggraph"
 
+// connectionType mirrors the stock connector's messaging edges.
+const connectionType = "messaging_system"
+
+// Metric names queried by Grafana's service graph.
+const (
+	requestMetricName = "traces_service_graph_request_total"
+	failedMetricName  = "traces_service_graph_request_failed_total"
+	latencyMetricName = "traces_service_graph_request_server_seconds"
+)
+
 type connectorImp struct {
 	config          Config
 	metricsConsumer consumer.Metrics
@@ -27,27 +40,18 @@ type connectorImp struct {
 
 	flushInterval time.Duration
 
-	// startTime is the cumulative-series start; constant for the process
-	// lifetime so Prometheus reads a monotonic counter rather than resets.
-	startTime pcommon.Timestamp
+	// The metric SDK owns aggregation: instruments hold the running series,
+	// the ManualReader snapshots them, temporality/start-timestamps and
+	// histogram bucketing are all handled for us.
+	meterProvider *sdkmetric.MeterProvider
+	reader        sdkmetric.Reader
 
-	mu    sync.Mutex
-	edges map[edgeKey]*edgeStats
+	requestCount  metric.Int64Counter
+	failedCount   metric.Int64Counter
+	serverLatency metric.Float64Histogram
 
 	ticker *time.Ticker
 	done   chan struct{}
-}
-
-// edgeKey identifies one directed edge in the service graph.
-type edgeKey struct {
-	source, target string
-}
-
-// edgeStats is the cumulative aggregation for a single edge. Every field only
-// ever grows over the process lifetime (cumulative temporality).
-type edgeStats struct {
-	requests uint64
-	failed   uint64
 }
 
 // Capabilities implements [connector.Traces].
@@ -76,7 +80,8 @@ func (c *connectorImp) Start(_ context.Context, _ component.Host) error {
 	return nil
 }
 
-// Shutdown stops the flush loop and emits a final snapshot.
+// Shutdown stops the flush loop, emits a final snapshot, and tears down the
+// meter provider.
 func (c *connectorImp) Shutdown(ctx context.Context) error {
 	if c.ticker != nil {
 		c.ticker.Stop()
@@ -84,7 +89,10 @@ func (c *connectorImp) Shutdown(ctx context.Context) error {
 	if c.done != nil {
 		close(c.done)
 	}
-	return c.flush(ctx)
+	if err := c.flush(ctx); err != nil {
+		return err
+	}
+	return c.meterProvider.Shutdown(ctx)
 }
 
 // ConsumeTraces implements [connector.Traces].
@@ -100,13 +108,53 @@ func newConnector(
 	logger.Info("Building msggraph connector")
 	cfg := config.(*Config)
 
+	// A ManualReader lets flush() pull a cumulative snapshot on demand; the
+	// View makes the histogram's bucket boundaries configurable declaratively.
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(reader),
+		sdkmetric.WithView(sdkmetric.NewView(
+			sdkmetric.Instrument{Name: latencyMetricName},
+			sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{
+				Boundaries: cfg.latencyBuckets(),
+			}},
+		)),
+	)
+	meter := mp.Meter(scopeName)
+
+	requestCount, err := meter.Int64Counter(
+		requestMetricName,
+		metric.WithDescription("Total messaging-graph requests observed per edge."),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("creating request counter: %w", err)
+	}
+	failedCount, err := meter.Int64Counter(
+		failedMetricName,
+		metric.WithDescription("Failed messaging-graph requests observed per edge."),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("creating failed counter: %w", err)
+	}
+	serverLatency, err := meter.Float64Histogram(
+		latencyMetricName,
+		metric.WithUnit("s"),
+		metric.WithDescription("Observed edge latency in seconds."),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("creating latency histogram: %w", err)
+	}
+
 	return &connectorImp{
 		config:          *cfg,
 		logger:          logger,
 		metricsConsumer: nextConsumer,
 		flushInterval:   cfg.flushInterval(),
-		startTime:       pcommon.NewTimestampFromTime(time.Now()),
-		edges:           make(map[edgeKey]*edgeStats),
+		meterProvider:   mp,
+		reader:          reader,
+		requestCount:    requestCount,
+		failedCount:     failedCount,
+		serverLatency:   serverLatency,
 	}, nil
 }
 
@@ -132,13 +180,13 @@ func (c *connectorImp) aggregateMetrics(ctx context.Context, td ptrace.Traces) e
 					if !ok {
 						continue
 					}
-					c.aggregateEdgeMetrics(edge)
+					c.recordEdge(ctx, edge)
 				case ptrace.SpanKindProducer:
 					edge, ok := buildSenderEdge(span, serviceName)
 					if !ok {
 						continue
 					}
-					c.aggregateEdgeMetrics(edge)
+					c.recordEdge(ctx, edge)
 				default:
 					continue
 				}
@@ -154,82 +202,128 @@ type edgeData struct {
 	LatencySec     float64
 }
 
-// aggregateEdgeMetrics folds one observed edge into the cumulative store.
-// Safe for concurrent callers (ConsumeTraces may run on multiple goroutines).
-func (c *connectorImp) aggregateEdgeMetrics(edge edgeData) bool {
-	key := edgeKey{source: edge.Source, target: edge.Target}
+// recordEdge folds one observed edge into the SDK instruments. The instruments
+// are safe for concurrent callers, so no locking is needed here.
+func (c *connectorImp) recordEdge(ctx context.Context, edge edgeData) {
+	attrs := metric.WithAttributeSet(attribute.NewSet(
+		attribute.String("client", edge.Source),
+		attribute.String("server", edge.Target),
+		attribute.String("connection_type", connectionType),
+	))
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	st, ok := c.edges[key]
-	if !ok {
-		st = &edgeStats{}
-		c.edges[key] = st
-	}
-
-	st.requests++
+	c.requestCount.Add(ctx, 1, attrs)
 	if edge.Failed {
-		st.failed++
+		c.failedCount.Add(ctx, 1, attrs)
 	}
-
-	return true
+	c.serverLatency.Record(ctx, edge.LatencySec, attrs)
 }
 
-// flush builds a cumulative snapshot of every edge and pushes it downstream.
+// flush pulls a cumulative snapshot from the SDK reader and pushes it
+// downstream in the collector's pdata representation.
 func (c *connectorImp) flush(ctx context.Context) error {
-	m := c.buildMetrics(pcommon.NewTimestampFromTime(time.Now()))
+	var rm metricdata.ResourceMetrics
+	if err := c.reader.Collect(ctx, &rm); err != nil {
+		return fmt.Errorf("collecting metrics: %w", err)
+	}
+
+	m := metricsFromSDK(rm)
 	if m.DataPointCount() == 0 {
 		return nil
 	}
 	return c.metricsConsumer.ConsumeMetrics(ctx, m)
 }
 
-// buildMetrics renders the current edge store into the two service-graph
-// counters Grafana queries: request_total and request_failed_total.
-func (c *connectorImp) buildMetrics(now pcommon.Timestamp) pmetric.Metrics {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+// metricsFromSDK bridges the metric SDK's data model (metricdata) into the
+// collector's pdata model (pmetric). It handles the only shapes this connector
+// emits: monotonic int64 sums and float64 histograms.
+func metricsFromSDK(rm metricdata.ResourceMetrics) pmetric.Metrics {
 	m := pmetric.NewMetrics()
-	sm := m.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
-	sm.Scope().SetName(scopeName)
 
-	requests := sm.Metrics().AppendEmpty()
-	requests.SetName("traces_service_graph_request_total")
-	reqSum := requests.SetEmptySum()
-	reqSum.SetIsMonotonic(true)
-	reqSum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	for _, sm := range rm.ScopeMetrics {
+		destSM := m.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+		destSM.Scope().SetName(sm.Scope.Name)
+		if sm.Scope.Version != "" {
+			destSM.Scope().SetVersion(sm.Scope.Version)
+		}
 
-	failed := sm.Metrics().AppendEmpty()
-	failed.SetName("traces_service_graph_request_failed_total")
-	failSum := failed.SetEmptySum()
-	failSum.SetIsMonotonic(true)
-	failSum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		for _, md := range sm.Metrics {
+			switch data := md.Data.(type) {
+			case metricdata.Sum[int64]:
+				dst := destSM.Metrics().AppendEmpty()
+				setMetricMeta(dst, md)
+				sum := dst.SetEmptySum()
+				sum.SetIsMonotonic(data.IsMonotonic)
+				sum.SetAggregationTemporality(toTemporality(data.Temporality))
+				for _, dp := range data.DataPoints {
+					d := sum.DataPoints().AppendEmpty()
+					d.SetStartTimestamp(pcommon.NewTimestampFromTime(dp.StartTime))
+					d.SetTimestamp(pcommon.NewTimestampFromTime(dp.Time))
+					d.SetIntValue(dp.Value)
+					putAttrs(d.Attributes(), dp.Attributes)
+				}
 
-	for key, st := range c.edges {
-		reqDP := reqSum.DataPoints().AppendEmpty()
-		reqDP.SetStartTimestamp(c.startTime)
-		reqDP.SetTimestamp(now)
-		reqDP.SetIntValue(int64(st.requests))
-		setEdgeAttrs(reqDP.Attributes(), key)
-
-		failDP := failSum.DataPoints().AppendEmpty()
-		failDP.SetStartTimestamp(c.startTime)
-		failDP.SetTimestamp(now)
-		failDP.SetIntValue(int64(st.failed))
-		setEdgeAttrs(failDP.Attributes(), key)
+			case metricdata.Histogram[float64]:
+				dst := destSM.Metrics().AppendEmpty()
+				setMetricMeta(dst, md)
+				h := dst.SetEmptyHistogram()
+				h.SetAggregationTemporality(toTemporality(data.Temporality))
+				for _, dp := range data.DataPoints {
+					d := h.DataPoints().AppendEmpty()
+					d.SetStartTimestamp(pcommon.NewTimestampFromTime(dp.StartTime))
+					d.SetTimestamp(pcommon.NewTimestampFromTime(dp.Time))
+					d.SetCount(dp.Count)
+					d.SetSum(dp.Sum)
+					d.ExplicitBounds().FromRaw(dp.Bounds)
+					d.BucketCounts().FromRaw(dp.BucketCounts)
+					if v, ok := dp.Min.Value(); ok {
+						d.SetMin(v)
+					}
+					if v, ok := dp.Max.Value(); ok {
+						d.SetMax(v)
+					}
+					putAttrs(d.Attributes(), dp.Attributes)
+				}
+			}
+		}
 	}
 
 	return m
 }
 
-// setEdgeAttrs stamps the client/server labels the service graph joins on.
-// connection_type mirrors the stock connector's messaging edges.
-func setEdgeAttrs(attrs pcommon.Map, key edgeKey) {
-	attrs.PutStr("client", key.source)
-	attrs.PutStr("server", key.target)
-	attrs.PutStr("connection_type", "messaging_system")
+func setMetricMeta(dst pmetric.Metric, md metricdata.Metrics) {
+	dst.SetName(md.Name)
+	dst.SetDescription(md.Description)
+	dst.SetUnit(md.Unit)
+}
+
+func toTemporality(t metricdata.Temporality) pmetric.AggregationTemporality {
+	switch t {
+	case metricdata.DeltaTemporality:
+		return pmetric.AggregationTemporalityDelta
+	case metricdata.CumulativeTemporality:
+		return pmetric.AggregationTemporalityCumulative
+	default:
+		return pmetric.AggregationTemporalityUnspecified
+	}
+}
+
+func putAttrs(dst pcommon.Map, set attribute.Set) {
+	for it := set.Iter(); it.Next(); {
+		kv := it.Attribute()
+		k := string(kv.Key)
+		switch kv.Value.Type() {
+		case attribute.STRING:
+			dst.PutStr(k, kv.Value.AsString())
+		case attribute.BOOL:
+			dst.PutBool(k, kv.Value.AsBool())
+		case attribute.INT64:
+			dst.PutInt(k, kv.Value.AsInt64())
+		case attribute.FLOAT64:
+			dst.PutDouble(k, kv.Value.AsFloat64())
+		default:
+			dst.PutStr(k, kv.Value.Emit())
+		}
+	}
 }
 
 func buildReceiverEdge(span ptrace.Span, serviceName string) (edgeData, bool) {
