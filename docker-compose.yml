@@ -64,6 +64,22 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
       OTEL_DEBUG_CONSOLE: "true"
 
+  receiver-2:
+    build: ./receiver
+    container_name: receiver-2
+    depends_on:
+      kafka:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC: events
+      KAFKA_GROUP_ID: receiver-2
+      OTEL_SERVICE_NAME: receiver-2
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_DEBUG_CONSOLE: "true"
+
   # --- Observability backbone ---
 
   otel-collector:
